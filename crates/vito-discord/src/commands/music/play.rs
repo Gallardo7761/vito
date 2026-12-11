@@ -1,16 +1,16 @@
-use vito_core::logging::{VLogger, VLoggerContext};
-use vito_core::music::query::{self, Query};
-use vito_core::music::track::Track;
+use rand::seq::SliceRandom;
 use serenity::{
     all::{
         CommandInteraction, CommandOptionType, Context, CreateCommand, CreateCommandOption,
-        EditInteractionResponse,
+        CreateEmbed, EditInteractionResponse,
     },
     async_trait,
 };
-use songbird::input::{Compose, YoutubeDl};
+use vito_core::logging::{VLogger, VLoggerContext};
+use vito_core::music::track::Track;
 
-use super::{Playback, bot_channel, guild_id, track_embed, user_channel};
+use super::source::{self, Loaded, Origin};
+use super::{Playback, bot_channel, guild_id, spotify, track_embed, user_channel};
 use crate::{
     commands::{CommandResult, VCommand, options, reply},
     embeds,
@@ -25,29 +25,46 @@ impl VCommand for Play {
     }
 
     fn register(&self) -> CreateCommand {
+        let origin = Origin::CHOICES.into_iter().fold(
+            CreateCommandOption::new(
+                CommandOptionType::String,
+                "origen",
+                "Dónde buscar si no es un enlace (YouTube por defecto)",
+            ),
+            |option, (name, value)| option.add_string_choice(name, value),
+        );
+
         CreateCommand::new(self.name())
-            .description("Pone una canción de YouTube o la añade a la cola")
+            .description("Pone canciones o playlists de YouTube o Spotify")
             .add_option(
                 CreateCommandOption::new(
                     CommandOptionType::String,
                     "query",
-                    "Enlace de YouTube o lo que quieras buscar",
+                    "Enlace de YouTube o Spotify, o lo que quieras buscar",
                 )
                 .required(true),
             )
+            .add_option(origin)
             .add_option(CreateCommandOption::new(
                 CommandOptionType::Boolean,
                 "next",
                 "Ponerla la siguiente en vez de al final de la cola",
             ))
+            .add_option(CreateCommandOption::new(
+                CommandOptionType::Boolean,
+                "shuffle",
+                "Barajar la playlist o el álbum antes de añadirlo",
+            ))
     }
 
     async fn run(&self, ctx: &Context, cmd: &CommandInteraction) -> CommandResult {
-        let (input, next) = {
+        let (input, origin, next, shuffle) = {
             let options = cmd.data.options();
             (
                 options::get_string(&options, "query").unwrap_or_default(),
+                Origin::parse(options::get_string(&options, "origen").as_deref()),
                 options::get_bool(&options, "next").unwrap_or(false),
+                options::get_bool(&options, "shuffle").unwrap_or(false),
             )
         };
 
@@ -90,41 +107,88 @@ impl VCommand for Play {
             return Err(e.into());
         }
 
-        let track = match fetch(&playback, &input, cmd.user.display_name()).await {
-            Ok(track) => track,
+        let spotify = spotify::get(ctx).await?;
+        let loaded = source::load(
+            &playback.http,
+            &spotify,
+            &input,
+            origin,
+            cmd.user.display_name(),
+        )
+        .await;
+        let mut loaded = match loaded {
+            Ok(loaded) => loaded,
             Err(e) => {
-                edit_error(ctx, cmd, "No he podido cargar esa canción").await?;
-                return Err(e);
+                edit_error(ctx, cmd, e.message).await?;
+                return e.cause.map_or(Ok(()), Err);
             }
         };
+        if shuffle {
+            loaded.tracks.shuffle(&mut rand::rng());
+        }
+
+        let Some(first) = loaded.tracks.first().cloned() else {
+            return edit_error(ctx, cmd, "No he encontrado nada con eso").await;
+        };
         VLogger::new(VLoggerContext::Discord).info(&format!(
-            "\"{input}\" resolved to \"{}\" <{}>",
-            track.title(),
-            track.url()
+            "\"{input}\" resolved to {} track(s), first \"{}\" <{}>",
+            loaded.tracks.len(),
+            first.title(),
+            first.url()
         ));
 
         let position = {
             let mut players = playback.players.lock().await;
             let queue = &mut players.entry(guild_id).or_default().queue;
+            let tracks = loaded.tracks.iter().cloned();
             if next {
-                queue.insert(track.clone())
+                queue.insert_many(tracks)
             } else {
-                queue.push(track.clone())
+                queue.push_many(tracks)
             }
-        };
+        }
+        .unwrap_or_default();
 
-        let title = if position == 0 {
-            playback.play(&track).await?;
-            "▶️ Sonando".to_string()
-        } else {
-            format!("➕ En la cola (posición {position})")
-        };
+        if position == 0 {
+            playback.play(&first).await?;
+        }
 
-        let embed = track_embed(&track).title(title);
+        let embed = added_embed(&loaded, &first, position);
         cmd.edit_response(&ctx.http, EditInteractionResponse::new().embed(embed))
             .await?;
         Ok(())
     }
+}
+
+fn added_embed(loaded: &Loaded, first: &Track, position: usize) -> CreateEmbed {
+    let Some((name, url)) = &loaded.collection else {
+        let title = if position == 0 {
+            "▶️ Sonando".to_string()
+        } else {
+            format!("➕ En la cola (posición {position})")
+        };
+        return track_embed(first).title(title);
+    };
+
+    let count = loaded.tracks.len();
+    let songs = if count == 1 { "canción" } else { "canciones" };
+    let mut text = format!("De **[{name}]({url})**");
+    if loaded.left_out > 0 {
+        text.push_str(&format!(
+            "\n-# Solo las primeras {}: el resto no cabe",
+            source::MAX_TRACKS
+        ));
+    }
+
+    if position == 0 {
+        text.push_str("\n▶️ Empieza a sonar la primera");
+    } else {
+        text.push_str(&format!("\nLa primera va en la posición {position}"));
+    }
+
+    track_embed(first)
+        .title(format!("➕ {count} {songs} añadidas"))
+        .field("Lista", text, false)
 }
 
 async fn edit_error(ctx: &Context, cmd: &CommandInteraction, text: &str) -> CommandResult {
@@ -132,27 +196,4 @@ async fn edit_error(ctx: &Context, cmd: &CommandInteraction, text: &str) -> Comm
     cmd.edit_response(&ctx.http, EditInteractionResponse::new().embed(embed))
         .await?;
     Ok(())
-}
-
-async fn fetch(playback: &Playback, input: &str, requested_by: &str) -> CommandResult<Track> {
-    let mut source = match query::parse(input) {
-        Query::Url(url) => YoutubeDl::new(playback.http.clone(), url),
-        Query::Search(search) => YoutubeDl::new_search(playback.http.clone(), search),
-    };
-    let metadata = source.aux_metadata().await?;
-
-    let url = metadata.source_url.ok_or("yt-dlp returned no URL")?;
-    let author = metadata
-        .artist
-        .or(metadata.channel)
-        .unwrap_or_else(|| "Desconocido".to_string());
-
-    Ok(Track::new(
-        metadata.title.unwrap_or_else(|| "Sin título".to_string()),
-        url,
-        metadata.thumbnail,
-        author,
-        metadata.duration,
-        requested_by.to_string(),
-    ))
 }

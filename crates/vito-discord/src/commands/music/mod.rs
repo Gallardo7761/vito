@@ -3,15 +3,21 @@ pub mod pause;
 pub mod play;
 pub mod queue;
 pub mod resume;
+pub mod seek;
+pub mod shuffle;
 pub mod skip;
+pub mod source;
+pub mod spotify;
 pub mod stop;
+pub mod track_loop;
 
 use std::collections::HashMap;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::Duration;
 
 use vito_core::logging::{VLogger, VLoggerContext};
-use vito_core::music::queue::Queue;
+use vito_core::music::queue::{LoopMode, Queue};
 use vito_core::music::track::{Track, format_duration};
 use serenity::all::{
     ChannelId, CommandInteraction, Context, CreateEmbed, CreateInteractionResponseMessage, GuildId,
@@ -37,6 +43,20 @@ impl TypeMapKey for HttpKey {
 pub struct Player {
     pub queue: Queue,
     pub handle: Option<TrackHandle>,
+    // Goes up every time a track starts or the music is stopped on purpose.
+    // Each track's end event remembers the generation it was started with
+    // and does nothing if it changed: stopping a track ourselves (skip, seek,
+    // stop) fires that event too, and it must not move the queue again.
+    generation: u64,
+}
+
+impl Player {
+    // Makes the end event of the current track do nothing and returns its
+    // handle, for the caller to stop once the lock is released.
+    pub fn detach(&mut self) -> Option<TrackHandle> {
+        self.generation += 1;
+        self.handle.take()
+    }
 }
 
 pub type Players = Arc<Mutex<HashMap<GuildId, Player>>>;
@@ -168,38 +188,68 @@ impl Playback {
     }
 
     pub async fn play(&self, track: &Track) -> CommandResult {
+        self.play_at(track, Duration::ZERO).await
+    }
+
+    pub async fn play_at(&self, track: &Track, start: Duration) -> CommandResult {
         let call = self
             .manager
             .get(self.guild_id)
             .ok_or("not in a voice channel")?;
 
+        let (generation, old) = {
+            let mut players = self.players.lock().await;
+            let player = players.entry(self.guild_id).or_default();
+            let old = player.detach();
+            (player.generation, old)
+        };
+        if let Some(old) = old {
+            let _ = old.stop();
+        }
+
         VLogger::new(VLoggerContext::Discord).info(&format!(
-            "Playing \"{}\" <{}>",
+            "Playing \"{}\" <{}> from {}",
             track.title(),
-            track.url()
+            track.audio(),
+            format_duration(start)
         ));
-        let source = stream(track.url())?;
+        let source = stream(track.audio(), start)?;
         let handle = call.lock().await.play_input(source.into());
-        handle.add_event(Event::Track(TrackEvent::End), TrackEnd(self.clone()))?;
+        handle.add_event(
+            Event::Track(TrackEvent::End),
+            TrackEnd {
+                playback: self.clone(),
+                generation,
+            },
+        )?;
         handle.add_event(
             Event::Track(TrackEvent::Error),
             TrackError(track.title().to_string()),
         )?;
 
-        self.players
-            .lock()
-            .await
-            .entry(self.guild_id)
-            .or_default()
-            .handle = Some(handle);
+        let current = {
+            let mut players = self.players.lock().await;
+            let player = players.entry(self.guild_id).or_default();
+            let current = player.generation == generation;
+            if current {
+                player.handle = Some(handle.clone());
+            }
+            current
+        };
+        if !current {
+            let _ = handle.stop();
+        }
         Ok(())
     }
 }
 
-/// Lets yt-dlp download the audio and pipe it to songbird: YouTube answers 403
-/// to the single whole-file request songbird's own HTTP source would make.
-fn stream(url: &str) -> std::io::Result<ChildContainer> {
-    let child = Command::new("yt-dlp")
+// Lets yt-dlp download the audio and pipe it to songbird: YouTube answers 403
+// to the single whole-file request songbird's own HTTP source would make.
+//
+// A pipe cannot be rewound, so to start later in the track ffmpeg reads the
+// pipe, drops everything before `start` and copies the rest to songbird.
+fn stream(source: &str, start: Duration) -> std::io::Result<ChildContainer> {
+    let mut ytdlp = Command::new("yt-dlp")
         .args([
             "-q",
             "--no-playlist",
@@ -209,28 +259,65 @@ fn stream(url: &str) -> std::io::Result<ChildContainer> {
             "-o",
             "-",
             "--",
-            url,
+            source,
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()?;
-    Ok(child.into())
+    if start.is_zero() {
+        return Ok(ytdlp.into());
+    }
+
+    let Some(audio) = ytdlp.stdout.take() else {
+        return Ok(ytdlp.into());
+    };
+    let ffmpeg = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-ss"])
+        .arg(start.as_secs().to_string())
+        .args(["-i", "pipe:0", "-vn", "-c:a", "copy", "-f", "matroska", "pipe:1"])
+        .stdin(audio)
+        .stdout(Stdio::piped())
+        .spawn();
+    match ffmpeg {
+        Ok(ffmpeg) => Ok(vec![ytdlp, ffmpeg].into()),
+        Err(e) => {
+            let _ = ytdlp.kill();
+            let _ = ytdlp.wait();
+            Err(e)
+        }
+    }
 }
 
-struct TrackEnd(Playback);
+struct TrackEnd {
+    playback: Playback,
+    generation: u64,
+}
 
 #[async_trait]
 impl songbird::EventHandler for TrackEnd {
-    async fn act(&self, _ctx: &EventContext<'_>) -> Option<Event> {
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
+        // songbird fires End after Error too: a track that failed is dropped
+        // instead of looped, or it would fail forever.
+        let failed = matches!(ctx, EventContext::Track(tracks)
+            if tracks.iter().any(|(state, _)| matches!(state.playing, PlayMode::Errored(_))));
+
         let next = {
-            let mut players = self.0.players.lock().await;
-            let player = players.get_mut(&self.0.guild_id)?;
+            let mut players = self.playback.players.lock().await;
+            let player = players.get_mut(&self.playback.guild_id)?;
+            if player.generation != self.generation {
+                return None;
+            }
             player.handle = None;
-            player.queue.advance().cloned()
+            let next = if failed {
+                player.queue.discard()
+            } else {
+                player.queue.advance()
+            };
+            next.cloned()
         };
 
         if let Some(track) = next
-            && let Err(e) = self.0.play(&track).await
+            && let Err(e) = self.playback.play(&track).await
         {
             VLogger::new(VLoggerContext::Discord).error("Error playing next track", e.as_ref());
         }
@@ -252,6 +339,14 @@ impl songbird::EventHandler for TrackError {
             }
         }
         None
+    }
+}
+
+pub fn loop_label(mode: LoopMode) -> &'static str {
+    match mode {
+        LoopMode::Off => "➡️ Sin bucle",
+        LoopMode::Track => "🔂 Repetir la canción",
+        LoopMode::Queue => "🔁 Repetir la cola",
     }
 }
 

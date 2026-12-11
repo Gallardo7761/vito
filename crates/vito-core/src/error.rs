@@ -62,6 +62,25 @@ impl fmt::Display for HierarchyError {
 
 impl std::error::Error for HierarchyError {}
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum SpotifyError {
+    NotFound,
+    Empty,
+    UnexpectedPage,
+}
+
+impl fmt::Display for SpotifyError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            SpotifyError::NotFound => write!(f, "No he encontrado eso en Spotify"),
+            SpotifyError::Empty => write!(f, "No tiene canciones que pueda poner"),
+            SpotifyError::UnexpectedPage => write!(f, "Spotify ha respondido algo que no entiendo"),
+        }
+    }
+}
+
+impl std::error::Error for SpotifyError {}
+
 #[derive(Debug)]
 pub struct GifError(nekosbest::NekosBestError);
 

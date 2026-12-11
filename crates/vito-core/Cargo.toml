@@ -10,3 +10,4 @@ colored.workspace = true
 rand.workspace = true
 mathengine.workspace = true
 nekosbest.workspace = true
+serde_json.workspace = true

@@ -3,7 +3,9 @@ use serenity::{
     async_trait,
 };
 
-use super::{guild_id, players, track_embed};
+use vito_core::music::queue::LoopMode;
+
+use super::{guild_id, loop_label, players, track_embed};
 use crate::commands::{CommandResult, VCommand, reply};
 
 const MAX_SHOWN: usize = 10;
@@ -40,17 +42,21 @@ impl VCommand for Queue {
                     })
                     .collect();
 
-                let hidden = queue.upcoming().count().saturating_sub(MAX_SHOWN);
+                let hidden = queue.upcoming_len().saturating_sub(MAX_SHOWN);
                 if hidden > 0 {
                     upcoming.push(format!("…y {hidden} más"));
                 }
 
-                let embed = track_embed(current).title("🎶 Sonando");
-                Some(if upcoming.is_empty() {
-                    embed
-                } else {
-                    embed.field("Siguientes", upcoming.join("\n"), false)
-                })
+                let mut embed = track_embed(current).title("🎶 Sonando");
+                if !upcoming.is_empty() {
+                    let total = queue.upcoming_len();
+                    embed =
+                        embed.field(format!("Siguientes ({total})"), upcoming.join("\n"), false);
+                }
+                if queue.loop_mode() != LoopMode::Off {
+                    embed = embed.field("Bucle", loop_label(queue.loop_mode()), false);
+                }
+                Some(embed)
             })
         };
 

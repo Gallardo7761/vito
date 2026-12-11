@@ -1,10 +1,7 @@
-# syntax=docker/dockerfile:1
-
 ARG RUST_VERSION=1.98
 ARG DEBIAN=trixie
 
 FROM rust:${RUST_VERSION}-slim-${DEBIAN} AS builder
-# libopus_sys builds Opus from source and links it statically.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cmake make g++ \
     && rm -rf /var/lib/apt/lists/*
@@ -19,7 +16,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM debian:${DEBIAN}-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 ADD --chmod=755 https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux /usr/local/bin/yt-dlp
 COPY --from=denoland/deno:bin /deno /usr/local/bin/deno

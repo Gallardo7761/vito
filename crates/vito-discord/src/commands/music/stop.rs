@@ -31,7 +31,7 @@ impl VCommand for Stop {
             let mut players = players.lock().await;
             players.get_mut(&guild_id).and_then(|player| {
                 player.queue.clear();
-                player.handle.take()
+                player.detach()
             })
         };
         if let Some(handle) = handle {

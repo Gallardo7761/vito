@@ -3,6 +3,7 @@ mod commands;
 mod embeds;
 mod permissions;
 
+use commands::music::spotify::{Spotify, SpotifyKey};
 use commands::music::{HttpKey, PlayersKey};
 use vito_core::logging::{VLogger, VLoggerContext};
 
@@ -24,11 +25,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let guild_ids = get_guild_ids()?;
     logger.info(format!("Chatting on guilds {:?}", guild_ids).as_str());
 
+    let http = reqwest::Client::new();
+    let spotify = Spotify::from_env(http.clone());
+    if spotify.can_search() {
+        logger.info("Spotify search is on");
+    } else {
+        logger.info("Spotify search is off: SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET are not set");
+    }
+
     let intents = GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES;
     let mut client = Client::builder(token, intents)
         .event_handler(Bot::new(guild_ids))
         .register_songbird()
-        .type_map_insert::<HttpKey>(reqwest::Client::new())
+        .type_map_insert::<HttpKey>(http)
+        .type_map_insert::<SpotifyKey>(std::sync::Arc::new(spotify))
         .type_map_insert::<PlayersKey>(Default::default())
         .await?;
 

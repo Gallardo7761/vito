@@ -70,6 +70,9 @@ pub fn get_all() -> Vec<Box<dyn VCommand>> {
         Box::new(music::resume::Resume),
         Box::new(music::stop::Stop),
         Box::new(music::queue::Queue),
+        Box::new(music::track_loop::Loop),
+        Box::new(music::shuffle::Shuffle),
+        Box::new(music::seek::Seek),
         Box::new(music::leave::Leave),
     ]
 }

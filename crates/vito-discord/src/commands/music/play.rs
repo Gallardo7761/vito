@@ -10,7 +10,7 @@ use vito_core::logging::{VLogger, VLoggerContext};
 use vito_core::music::track::Track;
 
 use super::source::{self, Loaded, Origin};
-use super::{Playback, bot_channel, guild_id, spotify, track_embed, user_channel};
+use super::{Playback, autoleave, bot_channel, guild_id, spotify, track_embed, user_channel};
 use crate::{
     commands::{CommandResult, VCommand, options, reply},
     embeds,
@@ -119,6 +119,7 @@ impl VCommand for Play {
         let mut loaded = match loaded {
             Ok(loaded) => loaded,
             Err(e) => {
+                autoleave::leave_when_idle(playback.clone());
                 edit_error(ctx, cmd, e.message).await?;
                 return e.cause.map_or(Ok(()), Err);
             }
@@ -139,7 +140,9 @@ impl VCommand for Play {
 
         let position = {
             let mut players = playback.players.lock().await;
-            let queue = &mut players.entry(guild_id).or_default().queue;
+            let player = players.entry(guild_id).or_default();
+            player.text_channel = Some(cmd.channel_id);
+            let queue = &mut player.queue;
             let tracks = loaded.tracks.iter().cloned();
             if next {
                 queue.insert_many(tracks)

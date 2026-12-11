@@ -6,6 +6,7 @@ use vito_core::status::VActivityType::{Listening, Playing, Watching};
 use vito_core::status::{self, VStatus};
 use serenity::all::{
     ActivityData, CommandInteraction, CreateCommand, EventHandler, GuildId, Interaction, Ready,
+    VoiceState,
 };
 use serenity::async_trait;
 use serenity::prelude::Context;
@@ -138,6 +139,10 @@ impl EventHandler for Bot {
             Interaction::Autocomplete(cmd) => self.autocomplete(&ctx, &cmd).await,
             _ => {}
         }
+    }
+
+    async fn voice_state_update(&self, ctx: Context, _old: Option<VoiceState>, new: VoiceState) {
+        commands::music::autoleave::on_voice_state(&ctx, &new).await;
     }
 }
 

@@ -3,7 +3,7 @@ use serenity::{
     async_trait,
 };
 
-use super::{Playback, listener_guild};
+use super::{Playback, autoleave, listener_guild};
 use crate::{
     commands::{CommandResult, VCommand, reply},
     embeds,
@@ -51,7 +51,10 @@ impl VCommand for Skip {
                 text.push_str(&format!("\n▶️ Ahora: **{}**", next.title()));
                 playback.play(&next).await?;
             }
-            None => text.push_str("\nLa cola se ha acabado"),
+            None => {
+                text.push_str("\nLa cola se ha acabado");
+                autoleave::leave_when_idle(playback);
+            }
         }
 
         let embed = embeds::base().description(text);

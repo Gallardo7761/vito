@@ -44,6 +44,13 @@ impl FromStr for LoopMode {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct QueuePage<'a> {
+    pub page: usize,
+    pub pages: usize,
+    pub tracks: Vec<(usize, &'a Track)>,
+}
+
 #[derive(Debug, Default)]
 pub struct Queue {
     current_track: Option<Track>,
@@ -136,6 +143,26 @@ impl Queue {
 
     pub fn upcoming_len(&self) -> usize {
         self.next_tracks.len()
+    }
+
+    /// The tracks waiting on `page` (from 0), `size` per page.
+    pub fn upcoming_page(&self, page: usize, size: usize) -> QueuePage<'_> {
+        let size = size.max(1);
+        let pages = self.next_tracks.len().div_ceil(size).max(1);
+        let page = page.min(pages - 1);
+        let tracks = self
+            .next_tracks
+            .iter()
+            .enumerate()
+            .skip(page * size)
+            .take(size)
+            .map(|(i, track)| (i + 1, track))
+            .collect();
+        QueuePage {
+            page,
+            pages,
+            tracks,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -361,5 +388,46 @@ mod tests {
         let mut expected: Vec<&str> = names.iter().map(String::as_str).collect();
         expected.sort_unstable();
         assert_eq!(sorted, expected);
+    }
+
+    fn page_titles<'a>(page: &QueuePage<'a>) -> Vec<(usize, &'a str)> {
+        page.tracks.iter().map(|(i, t)| (*i, t.title())).collect()
+    }
+
+    #[test]
+    fn pages_split_the_upcoming_tracks() {
+        let queue = queue_of(&["now", "a", "b", "c", "d", "e"]);
+        let first = queue.upcoming_page(0, 2);
+        assert_eq!((first.page, first.pages), (0, 3));
+        assert_eq!(page_titles(&first), [(1, "a"), (2, "b")]);
+
+        let last = queue.upcoming_page(2, 2);
+        assert_eq!(page_titles(&last), [(5, "e")]);
+    }
+
+    #[test]
+    fn page_past_the_end_shows_the_last_one() {
+        let queue = queue_of(&["now", "a", "b", "c"]);
+        let page = queue.upcoming_page(99, 2);
+        assert_eq!((page.page, page.pages), (1, 2));
+        assert_eq!(page_titles(&page), [(3, "c")]);
+    }
+
+    #[test]
+    fn empty_queue_has_one_empty_page() {
+        for queue in [Queue::new(), queue_of(&["now"])] {
+            let page = queue.upcoming_page(3, 10);
+            assert_eq!((page.page, page.pages), (0, 1));
+            assert!(page.tracks.is_empty());
+        }
+    }
+
+    #[test]
+    fn exact_pages_and_zero_size() {
+        let queue = queue_of(&["now", "a", "b", "c", "d"]);
+        assert_eq!(queue.upcoming_page(0, 2).pages, 2);
+        let page = queue.upcoming_page(1, 0);
+        assert_eq!((page.page, page.pages), (1, 4));
+        assert_eq!(page_titles(&page), [(2, "b")]);
     }
 }

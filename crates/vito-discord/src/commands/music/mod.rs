@@ -1,3 +1,4 @@
+pub mod autoleave;
 pub mod leave;
 pub mod pause;
 pub mod play;
@@ -20,8 +21,8 @@ use vito_core::logging::{VLogger, VLoggerContext};
 use vito_core::music::queue::{LoopMode, Queue};
 use vito_core::music::track::{Track, format_duration};
 use serenity::all::{
-    ChannelId, CommandInteraction, Context, CreateEmbed, CreateInteractionResponseMessage, GuildId,
-    UserId,
+    ChannelId, CommandInteraction, Context, CreateEmbed, CreateInteractionResponseMessage,
+    CreateMessage, GuildId, Http, MessageId, UserId,
 };
 use serenity::async_trait;
 use serenity::prelude::TypeMapKey;
@@ -48,6 +49,12 @@ pub struct Player {
     // and does nothing if it changed: stopping a track ourselves (skip, seek,
     // stop) fires that event too, and it must not move the queue again.
     generation: u64,
+    // Where /play was last used: tracks that start on their own are
+    // announced there.
+    pub text_channel: Option<ChannelId>,
+    // The last announcement, deleted when the next one is sent so the
+    // channel does not fill up.
+    announcement: Option<(ChannelId, MessageId)>,
 }
 
 impl Player {
@@ -173,6 +180,7 @@ pub async fn control(
 pub struct Playback {
     pub manager: Arc<Songbird>,
     pub http: reqwest::Client,
+    pub discord: Arc<Http>,
     pub players: Players,
     pub guild_id: GuildId,
 }
@@ -182,9 +190,62 @@ impl Playback {
         Ok(Self {
             manager: manager(ctx).await?,
             http: http(ctx).await?,
+            discord: ctx.http.clone(),
             players: players(ctx).await?,
             guild_id,
         })
+    }
+
+    pub async fn announce(&self, embed: CreateEmbed) {
+        let target = {
+            let mut players = self.players.lock().await;
+            players
+                .get_mut(&self.guild_id)
+                .and_then(|player| Some((player.text_channel?, player.announcement.take())))
+        };
+        let Some((channel, old)) = target else {
+            return;
+        };
+        if let Some((old_channel, old)) = old {
+            let _ = old_channel.delete_message(&self.discord, old).await;
+        }
+
+        let logger = VLogger::new(VLoggerContext::Discord);
+        match channel
+            .send_message(&self.discord, CreateMessage::new().embed(embed))
+            .await
+        {
+            Ok(message) => {
+                if let Some(player) = self.players.lock().await.get_mut(&self.guild_id) {
+                    player.announcement = Some((channel, message.id));
+                }
+            }
+            Err(e) => logger.error("Error announcing a track", &e),
+        }
+    }
+
+    pub async fn leave(&self, reason: &str) {
+        let player = self.players.lock().await.remove(&self.guild_id);
+        let Some(mut player) = player else {
+            let _ = self.manager.remove(self.guild_id).await;
+            return;
+        };
+        if let Some(handle) = player.detach() {
+            let _ = handle.stop();
+        }
+        if let Err(e) = self.manager.remove(self.guild_id).await {
+            VLogger::new(VLoggerContext::Discord).error("Error leaving the voice channel", &e);
+        }
+
+        if let Some((channel, old)) = player.announcement {
+            let _ = channel.delete_message(&self.discord, old).await;
+        }
+        if let Some(channel) = player.text_channel {
+            let embed = embeds::base().description(reason);
+            let _ = channel
+                .send_message(&self.discord, CreateMessage::new().embed(embed))
+                .await;
+        }
     }
 
     pub async fn play(&self, track: &Track) -> CommandResult {
@@ -301,25 +362,46 @@ impl songbird::EventHandler for TrackEnd {
         let failed = matches!(ctx, EventContext::Track(tracks)
             if tracks.iter().any(|(state, _)| matches!(state.playing, PlayMode::Errored(_))));
 
-        let next = {
+        let (ended, next, repeat) = {
             let mut players = self.playback.players.lock().await;
             let player = players.get_mut(&self.playback.guild_id)?;
             if player.generation != self.generation {
                 return None;
             }
             player.handle = None;
+            let ended = player.queue.current().map(|t| t.title().to_string());
+            let repeat = !failed && player.queue.loop_mode() == LoopMode::Track;
             let next = if failed {
                 player.queue.discard()
             } else {
                 player.queue.advance()
             };
-            next.cloned()
+            (ended, next.cloned(), repeat)
         };
 
-        if let Some(track) = next
-            && let Err(e) = self.playback.play(&track).await
-        {
+        let failed_note = ended
+            .filter(|_| failed)
+            .map(|title| format!("❌ No he podido poner **{title}**"));
+
+        let Some(track) = next else {
+            let mut text = failed_note.map(|note| note + "\n").unwrap_or_default();
+            text.push_str("✅ Se acabó la cola");
+            self.playback.announce(embeds::base().description(text)).await;
+            autoleave::leave_when_idle(self.playback.clone());
+            return None;
+        };
+
+        if let Err(e) = self.playback.play(&track).await {
             VLogger::new(VLoggerContext::Discord).error("Error playing next track", e.as_ref());
+            return None;
+        }
+        // A track on loop is announced once, not on every lap.
+        if !repeat {
+            let mut embed = track_embed(&track).title("▶️ Sonando");
+            if let Some(note) = failed_note {
+                embed = embed.field("Saltada", note, false);
+            }
+            self.playback.announce(embed).await;
         }
         None
     }

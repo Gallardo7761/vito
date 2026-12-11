@@ -3,7 +3,7 @@ use serenity::{
     async_trait,
 };
 
-use super::{listener_guild, players};
+use super::{Playback, autoleave, listener_guild, players};
 use crate::{
     commands::{CommandResult, VCommand, reply},
     embeds,
@@ -37,6 +37,7 @@ impl VCommand for Stop {
         if let Some(handle) = handle {
             handle.stop()?;
         }
+        autoleave::leave_when_idle(Playback::new(ctx, guild_id).await?);
 
         let embed = embeds::base().description("⏹️ Música parada y cola vacía");
         reply::send(
